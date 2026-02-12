@@ -1,16 +1,14 @@
-from fastapi import APIRouter, HTTPException, BackgroundTasks, Query, Depends, Request
+from fastapi import APIRouter, HTTPException, BackgroundTasks, Query, Request
 from fastapi.responses import RedirectResponse
 from authlib.integrations.starlette_client import OAuth
-from bson import ObjectId
-from datetime import datetime, timedelta,UTC,timezone
+from datetime import datetime, timedelta, timezone
 import secrets
 import os
-from app.utils.jwt_token import create_jwt
 from urllib.parse import quote
 
+from app.utils.jwt_token import create_jwt
 from ...schemas.auth import RegisterRequest, UserResponse, LoginRequest
 from ...core.security import hash_password, verify_password
-# from ...core.email import send_verification_email
 from ...core.email import BrevoEmailService
 from ...core.config import BACKEND_BASE_URL
 from ...db.mongo import db
@@ -18,43 +16,46 @@ from ...db.mongo import db
 router = APIRouter(prefix="/auth", tags=["Auth"])
 oauth = OAuth()
 
+# ✅ LOCAL DEVELOPMENT FLAG
+DEV_MODE = True
+
+
+# ================= REGISTER =================
 @router.post("/register", response_model=UserResponse)
 async def register(payload: RegisterRequest, background_tasks: BackgroundTasks):
-    
+
     if len(payload.password.encode("utf-8")) > 72:
         raise HTTPException(
             status_code=400,
             detail="Password too long. Please use at most 72 characters"
         )
-    
-    # Check existing user
+
     existing = await db.users.find_one({"email": payload.email})
-    
     if existing:
         raise HTTPException(status_code=400, detail="Email already registered")
-    
-    # Generate random verification link
+
     verification_token = secrets.token_urlsafe(32)
-    verification_expiry = datetime.now(UTC) + timedelta(hours=24)
-    
+    verification_expiry = datetime.now(timezone.utc) + timedelta(hours=24)
+
+    # ✅ DEV MODE auto verify
     user_doc = {
         "name": payload.name,
         "email": payload.email,
         "password_hash": hash_password(payload.password),
         "role": payload.role,
-        "is_verified": False,  # Changed to False for email verification flow
-        "verification_token": verification_token,  # Store the actual token
+        "is_verified": True if DEV_MODE else False,
+        "verification_token": verification_token,
         "verification_expiry": verification_expiry,
-        "created_at": datetime.now(UTC),
+        "created_at": datetime.now(timezone.utc),
     }
-    # Insert into users collection
+
     try:
         result = await db.users.insert_one(user_doc)
         created_user_id = result.inserted_id
     except Exception as e:
         raise HTTPException(status_code=500, detail="Failed to create user") from e
 
-    # Insert into role specific collections
+    # ---------- ROLE COLLECTION ----------
     try:
         if payload.role == "student":
             student_doc = {
@@ -62,9 +63,9 @@ async def register(payload: RegisterRequest, background_tasks: BackgroundTasks):
                 "name": payload.name,
                 "email": payload.email,
                 "branch": payload.branch,
-                "roll":payload.roll,
-                "year":payload.year,
-                "created_at":  datetime.now(UTC),
+                "roll": payload.roll,
+                "year": payload.year,
+                "created_at": datetime.now(timezone.utc),
             }
             await db.students.insert_one(student_doc)
 
@@ -76,9 +77,9 @@ async def register(payload: RegisterRequest, background_tasks: BackgroundTasks):
 
             teacher_doc = {
                 "userId": created_user_id,
-                "employee_id":payload.employee_id,
-                "phone":payload.phone,
-                "branch":payload.branch,
+                "employee_id": payload.employee_id,
+                "phone": payload.phone,
+                "branch": payload.branch,
                 "subjects": [],
                 "avatarUrl": None,
                 "department": None,
@@ -89,9 +90,7 @@ async def register(payload: RegisterRequest, background_tasks: BackgroundTasks):
                         "inApp": True,
                         "sound": False,
                     },
-                    "emailPreferences": {
-                        
-                    },
+                    "emailPreferences": {},
                     "thresholds": {
                         "warningVal": 75,
                         "safeVal": 85,
@@ -101,9 +100,8 @@ async def register(payload: RegisterRequest, background_tasks: BackgroundTasks):
                         "liveness": True,
                     },
                 },
-                "createdAt":  datetime.now(UTC),
-                "updatedAt":  datetime.now(UTC),
-                
+                "createdAt": datetime.now(timezone.utc),
+                "updatedAt": datetime.now(timezone.utc),
             }
 
             await db.teachers.insert_one(teacher_doc)
@@ -118,19 +116,17 @@ async def register(payload: RegisterRequest, background_tasks: BackgroundTasks):
             detail=f"Failed to create role-specific record: {str(e)}"
         )
 
-    # Build Verification link
+    # ---------- EMAIL ----------
     verify_link = f"{BACKEND_BASE_URL}/auth/verify-email?token={verification_token}"
-    
-    # send_verification_email(
-    #     to_email=payload.email,
-    #     verification_link=verify_link,
-    # )
-    background_tasks.add_task(
-         BrevoEmailService.send_verification_email,
-         payload.email,
-         payload.name,
-         verify_link
-    )
+
+    # ✅ Disable email sending locally
+    if not DEV_MODE:
+        background_tasks.add_task(
+            BrevoEmailService.send_verification_email,
+            payload.email,
+            payload.name,
+            verify_link
+        )
 
     token = create_jwt(
         user_id=str(created_user_id),
@@ -139,7 +135,7 @@ async def register(payload: RegisterRequest, background_tasks: BackgroundTasks):
     )
 
     return {
-        "user_id": str(result.inserted_id),
+        "user_id": str(created_user_id),
         "email": payload.email,
         "role": payload.role,
         "name": payload.name,
@@ -147,26 +143,22 @@ async def register(payload: RegisterRequest, background_tasks: BackgroundTasks):
     }
 
 
+# ================= LOGIN =================
 @router.post("/login", response_model=UserResponse)
 async def login(payload: LoginRequest):
-    email = payload.email
-    password = payload.password
-    
+
     user = await db.users.find_one({"email": payload.email})
 
-    # 1. Find user with this email
     if not user:
         raise HTTPException(status_code=401, detail="User not found")
-    
-    # 2. Verify the password of the user
+
     if not verify_password(payload.password, user["password_hash"]):
         raise HTTPException(status_code=401, detail="Wrong Password")
 
-    # 3. Check if user is verified or not
+    # ✅ stricter check
     if not user.get("is_verified", False):
         raise HTTPException(status_code=403, detail="Please verify your email first..")
-    
-    # 4. Generate JWT token
+
     token = create_jwt(
         user_id=str(user["_id"]),
         role=user["role"],
@@ -175,28 +167,29 @@ async def login(payload: LoginRequest):
 
     return {
         "user_id": str(user["_id"]),
-        "email": email,
+        "email": user["email"],
         "role": user["role"],
         "name": user["name"],
         "token": token
     }
 
 
-# Verify email route
+# ================= VERIFY EMAIL =================
 @router.get("/verify-email")
 async def verify_email(token: str = Query(...)):
+
     user = await db.users.find_one({"verification_token": token})
     if not user:
         raise HTTPException(status_code=400, detail="Invalid or expired token")
-    
-    # Check expiry
+
     expires_at = user.get("verification_expiry")
     if expires_at:
         if expires_at.tzinfo is None:
             expires_at = expires_at.replace(tzinfo=timezone.utc)
-        if expires_at and expires_at <  datetime.now(UTC):
+
+        if expires_at < datetime.now(timezone.utc):
             raise HTTPException(status_code=400, detail="Verification link expired")
-    
+
     await db.users.update_one(
         {"_id": user["_id"]},
         {
@@ -204,10 +197,11 @@ async def verify_email(token: str = Query(...)):
             "$unset": {"verification_token": "", "verification_expiry": ""},
         },
     )
-    
+
     return {"message": "Email verified successfully. You can now log in.."}
 
 
+# ================= GOOGLE AUTH =================
 oauth.register(
     name="google",
     client_id=os.getenv("GOOGLE_CLIENT_ID"),
@@ -216,14 +210,16 @@ oauth.register(
     client_kwargs={"scope": "openid email profile"},
 )
 
+
 @router.get("/google")
 async def google_login(request: Request):
     redirect_uri = os.getenv("GOOGLE_REDIRECT_URI")
     return await oauth.google.authorize_redirect(request, redirect_uri)
 
-# Login via google
+
 @router.get("/google/callback")
 async def google_callback(request: Request):
+
     token = await oauth.google.authorize_access_token(request)
 
     resp = await oauth.google.get(
@@ -249,7 +245,6 @@ async def google_callback(request: Request):
             detail="Please verify your email before logging in."
         )
 
-    # CREATE JWT (MATCH NORMAL LOGIN)
     jwt_token = create_jwt(
         user_id=str(user["_id"]),
         role=user["role"],

@@ -2,7 +2,7 @@
 from app.db.mongo import db
 from fastapi import APIRouter, Depends, UploadFile, File, HTTPException, status
 from pathlib import Path
-from datetime import datetime, UTC
+from datetime import datetime, timezone
 
 from app.core.cloudinary_config import cloudinary
 from cloudinary.uploader import upload
@@ -70,7 +70,7 @@ async def patch_settings_route(
         raise HTTPException(status_code=400, detail="Invalid payload")
 
     user_id = validate_object_id(current["id"])
-    now = datetime.now(UTC)
+    now = datetime.now(timezone.utc)
 
     # Extract fields that need to sync across collections
     user_updates = {}
@@ -294,7 +294,7 @@ async def verify_student(
 
     result = await db.subjects.update_one(
         {"_id": subj_id, "professor_ids": prof_id, "students.student_id": stud_id},
-        {"$set": {"students.$.verified": True, "updated_at": datetime.now(UTC)}},
+        {"$set": {"students.$.verified": True, "updated_at": datetime.now(timezone.utc)}},
     )
 
     if result.modified_count == 0:
